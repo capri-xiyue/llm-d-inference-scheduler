@@ -117,6 +117,21 @@ func (e *Executor) location(id string) (Location, bool) {
 	return l, ok
 }
 
+func (e *Executor) locationsForOwner(owner string) Locations {
+	if owner == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out Locations
+	for _, l := range e.locs {
+		if l.Owner == owner {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 func (e *Executor) isDirect(id string) bool {
 	l, ok := e.location(id)
 	return ok && l.Direct()
@@ -134,6 +149,9 @@ func (e *Executor) sendDirect(o owned, session string) bool {
 	payload := map[string]any{"lease_id": o.Lease}
 	if o.Action == ActionRetain {
 		payload["ttl_s"] = min(o.TTL, e.maxTTL).Seconds()
+		if o.Priority > 0 {
+			payload["priority"] = o.Priority
+		}
 	}
 	message := map[string]any{
 		"protocol_version": protocolVersion, "message_id": uuid.NewString(), "endpoint": loc.Owner,

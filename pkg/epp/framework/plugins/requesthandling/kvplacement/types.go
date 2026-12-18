@@ -60,6 +60,11 @@ type TriggerType string
 const (
 	// TriggerRequest fires once per request, after scheduling picked an endpoint.
 	TriggerRequest TriggerType = "request"
+	// TriggerResponse fires once per request at end of stream, after the model
+	// server finishes responding. No next request is in flight yet: intents for
+	// direct locations are sent immediately out-of-band, while non-retain
+	// intents for engine tiers wait for the next request to that engine.
+	TriggerResponse TriggerType = "response"
 	// TriggerLifecycle fires when an agent runtime reports a session event.
 	// No request is in flight for it.
 	TriggerLifecycle TriggerType = "lifecycle"
@@ -99,10 +104,15 @@ type Snapshot struct {
 	Thread          string // main conversation or one sub-agent
 	ParentThread    string
 	RequestID       string
+	Role            string // optional agent role header (e.g. "locator", "tester")
 	Headers         map[string]string
-	SessionRequests int64       // requests of the session completed before this one
-	LastResponseAt  time.Time   // end of the session's previous response
-	Leases          []HeldLease // leases of the session, in every location
+	ResponseHeaders map[string]string // populated on TriggerResponse
+	FinishReason    string            // populated on TriggerResponse (e.g. "tool_calls", "stop")
+	Action          string            // populated on TriggerResponse (header override or mapped from FinishReason)
+	Error           bool              // true on TriggerResponse when the response failed or aborted
+	SessionRequests int64             // requests of the session completed before this one
+	LastResponseAt  time.Time         // end of the session's previous response
+	Leases          []HeldLease       // leases of the session, in every location
 	// Locations are the KV locations a policy can act on. For a request they
 	// are the locations of the endpoint that serves it. For a session event
 	// they are the locations where the session holds a lease.
@@ -129,6 +139,9 @@ type Intent struct {
 	Target string
 	// TTL bounds a retain.
 	TTL time.Duration
+	// Priority is an optional positive eviction priority for ActionRetain
+	// (higher values favor longer retention). Zero leaves the tier default.
+	Priority float64
 	// Request makes an invalidate act on the KV that the request carrying it
 	// stores. The engine drops that KV when the request finishes. Lease is not
 	// used.

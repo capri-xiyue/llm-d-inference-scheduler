@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,9 +32,12 @@ import (
 	compbasemetrics "k8s.io/component-base/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -45,10 +50,13 @@ const (
 	// ExecutorType is the registered type of the executor.
 	ExecutorType = "kv-executor"
 
-	fieldKVHints    = "kv_hints"
-	protocolVersion = "0.1"
-	actionVersion   = "1.0"
-	maxLeaseIDLen   = 256 // the engine rejects longer ids
+	fieldKVHints         = "kv_hints"
+	protocolVersion      = "0.1"
+	actionVersion        = "1.0"
+	maxLeaseIDLen        = 256 // the engine rejects longer ids
+	headerRoleOverride   = "x-cachescout-role"
+	headerAgentRole      = "x-agent-role"
+	headerActionOverride = "x-cachescout-action"
 )
 
 // engineCPUActions maps intents to the hints of the vLLM CPU offload tier.
@@ -94,7 +102,10 @@ type ExecutorConfig struct {
 	LifecycleAddress string `json:"lifecycleAddress,omitempty"`
 }
 
-var _ fwkrh.PreRequest = &Executor{}
+var (
+	_ fwkrh.PreRequest            = &Executor{}
+	_ fwkrh.ResponseBodyProcessor = &Executor{}
+)
 
 // Executor runs the policies and carries out their intents. Engines accept
 // hints only on a request. An intent for another engine therefore waits for
@@ -106,6 +117,7 @@ type Executor struct {
 	maxTTL     time.Duration
 	maxActions int
 	tier       string
+	now        func() time.Time
 
 	mu       sync.Mutex
 	deferred map[string][]owned           // location -> intents waiting for a request
@@ -194,7 +206,7 @@ func NewExecutor(name string, cfg ExecutorConfig, policies []KVPlacementPolicy) 
 	}
 	e := &Executor{
 		name: plugin.TypedName{Type: ExecutorType, Name: name}, policies: policies,
-		maxTTL: time.Hour, maxActions: 16, deferred: map[string][]owned{},
+		maxTTL: time.Hour, maxActions: 16, now: time.Now, deferred: map[string][]owned{},
 		leases: map[string]map[leaseKey]held{},
 		locs:   map[string]Location{}, directQ: make(chan directMsg, directQueueSize),
 	}
@@ -243,7 +255,8 @@ func (e *Executor) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 
-	trigger := Trigger{Type: TriggerRequest, Location: location, Time: time.Now()}
+	nowTs := e.now()
+	trigger := Trigger{Type: TriggerRequest, Location: location, Time: nowTs}
 	snapshot := snapshotOf(request)
 	snapshot.Leases = e.heldBy(snapshot.Session, trigger.Time)
 	snapshot.Locations = e.locationsOf(targetEndpoint(result))
@@ -306,6 +319,75 @@ func (e *Executor) PreRequest(ctx context.Context, request *scheduling.Inference
 	return nil
 }
 
+// ResponseBody runs policies that subscribe to TriggerResponse at end of
+// stream. Intents for direct locations are dispatched immediately out-of-band
+// (e.g. re-ranking or demoting on a CPU/sidecar tier once the turn-ending
+// action is known). Non-retain intents for engine tiers are deferred until the
+// next request to that engine.
+func (e *Executor) ResponseBody(ctx context.Context, request *scheduling.InferenceRequest, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+	if request == nil || response == nil || !response.EndOfStream {
+		return
+	}
+	hasRespPolicy := false
+	for _, p := range e.policies {
+		if hasTrigger(p, TriggerResponse) {
+			hasRespPolicy = true
+			break
+		}
+	}
+	if !hasRespPolicy {
+		return
+	}
+
+	at := response.CompleteTimestamp
+	if at.IsZero() {
+		at = e.now()
+	}
+	owner := ""
+	location := ""
+	if targetEndpoint != nil {
+		owner = targetEndpoint.ID.String()
+		if owner != "" {
+			location = owner + "/" + e.tier
+		}
+	}
+
+	trigger := Trigger{Type: TriggerResponse, Location: location, Time: at}
+	snapshot := snapshotOf(request)
+	snapshot.ResponseHeaders = response.Headers
+	snapshot.FinishReason, snapshot.Action = responseOutcome(response)
+	snapshot.Error = responseFailed(response)
+	snapshot.Leases = e.heldBy(snapshot.Session, at)
+	snapshot.Locations = e.locationsForOwner(owner)
+
+	for _, p := range e.policies {
+		if !hasTrigger(p, TriggerResponse) {
+			continue
+		}
+		for _, in := range p.Decide(ctx, trigger, snapshot) {
+			o := owned{Intent: in, policy: p.TypedName().Name, at: at}
+			if o.Target != "" && e.isDirect(o.Target) {
+				if o.Action != ActionFetch && e.askedAfter(snapshot.Session, o) {
+					record(o, "stale")
+				} else if e.sendDirect(o, snapshot.Session) && o.Action != ActionFetch {
+					e.track(snapshot.Session, o.Target, []owned{o}, at)
+				}
+				continue
+			}
+			// Engine tiers cannot take a retain without a request carrying it.
+			if !e.valid(&o) || o.Target == "" || o.Action == ActionRetain {
+				record(o, "dropped")
+				continue
+			}
+			if e.askedAfter(snapshot.Session, o) {
+				record(o, "stale")
+				continue
+			}
+			e.deferIntent(o)
+		}
+	}
+}
+
 func (e *Executor) valid(o *owned) bool {
 	if o.Request {
 		// Only the CPU tier can drop the KV a request stored.
@@ -356,6 +438,20 @@ func (e *Executor) takeDeferred(location string, room int) []owned {
 	return out
 }
 
+func clampGPUPriority(priority float64) int {
+	if priority <= 0 || math.IsNaN(priority) || math.IsInf(priority, 0) {
+		return gpuPriority
+	}
+	p := int(math.Round(priority))
+	if p < 1 {
+		return 1
+	}
+	if p > 100 {
+		return 100
+	}
+	return p
+}
+
 // envelope encodes intents for the tier. Deferred actions come after
 // the request's own, and each names its own lease.
 func envelope(intents []owned, tier string) map[string]any {
@@ -365,7 +461,7 @@ func envelope(intents []owned, tier string) map[string]any {
 			actions = append(actions, map[string]any{
 				"action_id": fmt.Sprintf("g%d", i), "action_type": "vllm.set_priority", "action_version": actionVersion,
 				"payload": map[string]any{
-					"apply_at": "completion", "location": "GPU", "priority": gpuPriority,
+					"apply_at": "completion", "location": "GPU", "priority": clampGPUPriority(o.Priority),
 					"blocks":   map[string]any{"type": "token_range", "start": 0, "end": nil},
 					"ttl_unit": "ms", "ttl_value": max(o.TTL.Milliseconds(), 1),
 				},
@@ -380,6 +476,9 @@ func envelope(intents []owned, tier string) map[string]any {
 		}
 		if o.Action == ActionRetain {
 			payload["ttl_s"] = o.TTL.Seconds()
+			if o.Priority > 0 {
+				payload["priority"] = o.Priority
+			}
 		}
 		actions = append(actions, map[string]any{
 			"action_id": fmt.Sprintf("a%d", i), "action_type": engineCPUActions[o.Action],
@@ -435,8 +534,69 @@ func snapshotOf(request *scheduling.InferenceRequest) Snapshot {
 	s.Session, _ = scheduling.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
 	s.Thread, _ = scheduling.ReadRequestAttribute[string](request, agentidentity.ThreadIDKey)
 	s.ParentThread, _ = scheduling.ReadRequestAttribute[string](request, agentidentity.ParentThreadIDKey)
+	s.Role = headerLookup(request.Headers, headerRoleOverride, headerAgentRole)
 	if st, ok := sessionstate.ReadSessionState(request); ok {
 		s.SessionRequests, s.LastResponseAt = st.CompletedRequests, st.LastResponseAt
 	}
 	return s
+}
+
+func headerLookup(headers map[string]string, keys ...string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		if v := strings.TrimSpace(headers[k]); v != "" {
+			return v
+		}
+	}
+	for hk, hv := range headers {
+		for _, k := range keys {
+			if strings.EqualFold(hk, k) {
+				if v := strings.TrimSpace(hv); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func responseOutcome(response *fwkrh.Response) (finishReason, action string) {
+	if response == nil {
+		return "", ""
+	}
+	if response.Completion != nil {
+		finishReason = strings.ToLower(strings.TrimSpace(response.Completion.FinishReason))
+	}
+	if raw := headerLookup(response.Headers, headerActionOverride); raw != "" {
+		return finishReason, raw
+	}
+	switch finishReason {
+	case "tool_calls", "function_call":
+		return finishReason, "tool"
+	case "stop":
+		return finishReason, "stop"
+	default:
+		return finishReason, ""
+	}
+}
+
+func responseFailed(response *fwkrh.Response) bool {
+	if response == nil {
+		return false
+	}
+	if response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
+		return true
+	}
+	if response.Headers != nil {
+		status := response.Headers[reqcommon.PseudoHeaderStatus]
+		if status == "" {
+			status = response.Headers[reqcommon.HeaderStatus]
+		}
+		if status != "" && errcommon.ModelServerStatusCode(status) != "" {
+			return true
+		}
+	}
+	return false
 }

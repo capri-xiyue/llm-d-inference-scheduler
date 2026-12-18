@@ -1002,6 +1002,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(kvplacement.LocationProducerType, fwkplugin.StabilityAlpha, kvplacement.LocationProducerFactory)
 	fwkplugin.Register(kvplacement.SessionRetentionType, fwkplugin.StabilityAlpha, kvplacement.SessionRetentionFactory)
 	fwkplugin.Register(kvplacement.SessionLifecycleType, fwkplugin.StabilityAlpha, kvplacement.SessionLifecycleFactory)
+	fwkplugin.Register(kvplacement.CacheScoutType, fwkplugin.StabilityAlpha, kvplacement.CacheScoutFactory)
 	fwkplugin.RegisterWithPluginDependencies(kvplacement.ExecutorType, fwkplugin.StabilityAlpha, kvplacement.ExecutorFactory, kvplacement.ExecutorConfigParser)
 	fwkplugin.Register(loraresidency.Type, fwkplugin.StabilityAlpha, loraresidency.Factory)
 	fwkplugin.Register(forwardtokens.PluginType, fwkplugin.StabilityAlpha, forwardtokens.PluginFactory)
