@@ -84,8 +84,9 @@ func (e *Executor) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// Lifecycle runs the policies for one session event. Their intents wait for
-// the next request to the engine that holds the KV.
+// Lifecycle runs the policies for one session event. An intent for a direct
+// tier is sent at once. Any other waits for the next request to the engine
+// that holds the KV.
 func (e *Executor) Lifecycle(ctx context.Context, session string, event LifecycleEvent, at time.Time) {
 	trigger := Trigger{Type: TriggerLifecycle, Event: event, Time: at}
 	snapshot := Snapshot{Session: session, Leases: e.heldBy(session, time.Now())}
@@ -95,6 +96,14 @@ func (e *Executor) Lifecycle(ctx context.Context, session string, event Lifecycl
 		}
 		for _, in := range p.Decide(ctx, trigger, snapshot) {
 			o := owned{Intent: in, policy: p.TypedName().Name, at: at}
+			if o.Target != "" && e.isDirect(o.Target) {
+				if o.Action != ActionFetch && e.askedAfter(session, o) {
+					record(o, "stale")
+				} else if e.sendDirect(o, session) && o.Action != ActionFetch {
+					e.track(session, o.Target, []owned{o}, time.Now())
+				}
+				continue
+			}
 			// A retain needs a request of its own, so an event cannot grant one.
 			if !e.valid(&o) || o.Target == "" || o.Action == ActionRetain {
 				record(o, "dropped")
@@ -125,7 +134,7 @@ func (e *Executor) heldBy(session string, now time.Time) []HeldLease {
 	var out []HeldLease
 	for k, h := range e.leases[session] {
 		if h.expires.After(now) {
-			out = append(out, HeldLease{Lease: k.lease, Location: k.location, Expires: h.expires})
+			out = append(out, HeldLease{Lease: k.lease, Location: k.location, Expires: h.expires, Direct: e.isDirect(k.location)})
 		}
 	}
 	return out
@@ -227,18 +236,21 @@ func (p *SessionLifecycle) Triggers() []TriggerType {
 	return []TriggerType{TriggerRequest, TriggerLifecycle}
 }
 
-// Decide returns a demote for every lease the session holds. A
-// resumed session needs nothing here: its next request takes a lease again.
+// Decide returns a demote for every lease when the session is suspended or
+// ends. When it resumes, it asks each direct tier to fetch the KV. An engine
+// tier needs nothing on resume: the next request takes a lease again.
 func (p *SessionLifecycle) Decide(ctx context.Context, t Trigger, s Snapshot) []Intent {
 	if t.Type == TriggerRequest {
 		return p.SessionRetention.Decide(ctx, t, s)
 	}
-	if t.Event != EventSuspended && t.Event != EventEnded {
-		return nil
-	}
 	out := make([]Intent, 0, len(s.Leases))
 	for _, l := range s.Leases {
-		out = append(out, Intent{Action: ActionDemote, Lease: l.Lease, Target: l.Location})
+		switch {
+		case t.Event == EventSuspended || t.Event == EventEnded:
+			out = append(out, Intent{Action: ActionDemote, Lease: l.Lease, Target: l.Location})
+		case t.Event == EventResumed && l.Direct:
+			out = append(out, Intent{Action: ActionFetch, Lease: l.Lease, Target: l.Location})
+		}
 	}
 	return out
 }

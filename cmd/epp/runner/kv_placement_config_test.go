@@ -38,10 +38,13 @@ plugins:
 - type: kv-executor
   parameters:
     policies: [keep-sessions]
+    directTiers:
+    - {name: node, port: 9400, host: node}
 - type: session-retention-policy
   name: keep-sessions
   parameters:
     ttl: 20m
+    tiers: [node]
 - type: agent-identity
 `
 	opts.PoolName = "kv-placement-pool"

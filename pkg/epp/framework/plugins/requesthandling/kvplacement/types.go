@@ -47,6 +47,9 @@ const (
 	ActionDemote Action = "demote"
 	// ActionInvalidate removes the KV from the location.
 	ActionInvalidate Action = "invalidate"
+	// ActionFetch asks a location to bring KV close to its engine before the
+	// next request needs it. Only a direct tier can take it.
+	ActionFetch Action = "fetch"
 )
 
 // TriggerType says why a policy runs.
@@ -85,6 +88,8 @@ type HeldLease struct {
 	Lease    string
 	Location string
 	Expires  time.Time
+	// Direct says the location takes hints with no request to carry them.
+	Direct bool
 }
 
 // Snapshot is what a policy may read. Fields are zero when no producer

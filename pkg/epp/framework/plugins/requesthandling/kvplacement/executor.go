@@ -33,6 +33,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -88,6 +89,9 @@ type ExecutorConfig struct {
 	MaxActionsPerRequest int `json:"maxActionsPerRequest,omitempty"`
 	// Tier is the engine memory the hints act on, "cpu" (default), "gpu" or "all".
 	Tier string `json:"tier,omitempty"`
+	// DirectTiers lists tiers that take hints on their own endpoint. An intent
+	// for one of them is sent at once. Engine tiers still need a request.
+	DirectTiers []DirectTier `json:"directTiers,omitempty"`
 	// LifecycleAddress is where the executor listens for session events, for
 	// example ":9099". Empty disables it. The endpoint has no authentication,
 	// so it must not be reachable from outside the cluster.
@@ -98,7 +102,8 @@ var _ fwkrh.PreRequest = &Executor{}
 
 // Executor runs the policies and carries out their intents. Engines accept
 // hints only on a request. An intent for another engine therefore waits for
-// the next request to that engine.
+// the next request to that engine. A direct tier takes hints on its own
+// endpoint, so an intent for it is sent at once.
 type Executor struct {
 	name       plugin.TypedName
 	policies   []KVPlacementPolicy
@@ -110,6 +115,10 @@ type Executor struct {
 	deferred map[string][]owned           // location -> intents waiting for a request
 	leases   map[string]map[leaseKey]held // session -> its leases
 	lastGC   time.Time
+
+	direct  map[string]DirectTier // tier name -> how to reach it
+	hosts   map[string]hostAddr   // endpoint -> its addresses, learned from requests
+	directQ chan directMsg
 }
 
 type leaseKey struct{ lease, location string }
@@ -170,6 +179,7 @@ func ExecutorFactory(name string, raw *json.Decoder, handle plugin.Handle) (plug
 	if err != nil {
 		return nil, err
 	}
+	e.StartDirect(handle.Context())
 	if cfg.LifecycleAddress != "" {
 		if err := e.serveLifecycle(handle.Context(), cfg.LifecycleAddress); err != nil {
 			return nil, err
@@ -191,7 +201,13 @@ func NewExecutor(name string, cfg ExecutorConfig, policies []KVPlacementPolicy) 
 		name: plugin.TypedName{Type: ExecutorType, Name: name}, policies: policies,
 		maxTTL: time.Hour, maxActions: 16, deferred: map[string][]owned{},
 		leases: map[string]map[leaseKey]held{},
+		hosts:  map[string]hostAddr{}, directQ: make(chan directMsg, directQueueSize),
 	}
+	direct, err := validateDirectTiers(cfg.DirectTiers)
+	if err != nil {
+		return nil, err
+	}
+	e.direct = direct
 	switch cfg.Tier {
 	case "", TierCPU:
 		e.tier = TierCPU
@@ -235,6 +251,9 @@ func (e *Executor) PreRequest(ctx context.Context, request *scheduling.Inference
 	if location == "" || request == nil {
 		return nil
 	}
+	if md := targetMetadata(result); md != nil {
+		e.rememberHost(md.ID.String(), hostAddr{pod: md.Address, node: md.NodeAddress})
+	}
 	trigger := Trigger{Type: TriggerRequest, Location: location, Time: time.Now()}
 	snapshot := snapshotOf(request)
 	snapshot.Leases = e.heldBy(snapshot.Session, trigger.Time)
@@ -245,6 +264,12 @@ func (e *Executor) PreRequest(ctx context.Context, request *scheduling.Inference
 		}
 		for _, in := range p.Decide(ctx, trigger, snapshot) {
 			o := owned{Intent: in, policy: p.TypedName().Name, at: trigger.Time}
+			if o.Target != "" && e.isDirect(o.Target) {
+				if e.sendDirect(o, snapshot.Session) && o.Action != ActionFetch {
+					e.track(snapshot.Session, o.Target, []owned{o}, trigger.Time)
+				}
+				continue
+			}
 			switch {
 			case !e.valid(&o):
 				record(o, "dropped")
@@ -395,15 +420,19 @@ func mutablePayload(request *scheduling.InferenceRequest) (fwkrequest.PayloadMap
 	return payload, ok && payload != nil
 }
 
-func targetLocation(result *scheduling.SchedulingResult, tier string) string {
+func targetMetadata(result *scheduling.SchedulingResult) *fwkdl.EndpointMetadata {
 	if result == nil {
-		return ""
+		return nil
 	}
 	profile := result.ProfileResults[result.PrimaryProfileName]
 	if profile == nil || len(profile.TargetEndpoints) == 0 {
-		return ""
+		return nil
 	}
-	if md := profile.TargetEndpoints[0].GetMetadata(); md != nil {
+	return profile.TargetEndpoints[0].GetMetadata()
+}
+
+func targetLocation(result *scheduling.SchedulingResult, tier string) string {
+	if md := targetMetadata(result); md != nil {
 		return md.ID.String() + "/" + tier
 	}
 	return ""
