@@ -21,42 +21,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-)
 
-// DirectTier is a KV tier that takes hints on its own endpoint. No request has
-// to carry them, so a hint can go out the moment a policy decides. An example
-// is a cache daemon on the node, or a sidecar of the engine.
-type DirectTier struct {
-	// Name is the tier, the last part of a location, for example "node". It is
-	// also the prefix of the action types, for example "node.retain".
-	Name string `json:"name"`
-	// Port is where the tier listens.
-	Port int `json:"port"`
-	// Host picks the address: "pod" (default) is the engine pod's own address,
-	// "node" is the address of the node the pod runs on.
-	Host string `json:"host,omitempty"`
-	// Path is the HTTP path that takes hints. Default /v1/kv_hints.
-	Path string `json:"path,omitempty"`
-}
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+)
 
 const (
-	hostPod           = "pod"
-	hostNode          = "node"
-	defaultDirectPath = "/v1/kv_hints"
-	directQueueSize   = 4096
-	directWorkers     = 4
-	directTimeout     = 2 * time.Second
+	directQueueSize = 4096
+	directWorkers   = 4
+	directTimeout   = 2 * time.Second
 )
 
-// directVerbs maps intents to the verbs of a direct tier.
+// directVerbs maps intents to the verbs of a direct location.
 var directVerbs = map[Action]string{
 	ActionRetain:     "retain",
 	ActionDemote:     "release",
@@ -64,64 +44,14 @@ var directVerbs = map[Action]string{
 	ActionFetch:      "prefetch",
 }
 
-type hostAddr struct{ pod, node string }
-
 type directMsg struct {
 	o    owned
 	url  string
 	body []byte
 }
 
-// LocationOn returns the location of another tier on the same endpoint.
-func LocationOn(location, tier string) string {
-	return endpointOf(location) + "/" + tier
-}
-
-func tierOf(location string) string {
-	return location[strings.LastIndex(location, "/")+1:]
-}
-
-func endpointOf(location string) string {
-	if i := strings.LastIndex(location, "/"); i >= 0 {
-		return location[:i]
-	}
-	return location
-}
-
-func validateDirectTiers(tiers []DirectTier) (map[string]DirectTier, error) {
-	out := map[string]DirectTier{}
-	for _, t := range tiers {
-		switch {
-		case t.Name == "" || strings.ContainsAny(t.Name, "/."):
-			return nil, fmt.Errorf("%s: direct tier name %q is not valid", ExecutorType, t.Name)
-		case t.Name == TierCPU || t.Name == TierGPU || t.Name == TierAll:
-			return nil, fmt.Errorf("%s: direct tier name %q is an engine tier", ExecutorType, t.Name)
-		case t.Port < 1 || t.Port > 65535:
-			return nil, fmt.Errorf("%s: direct tier %q needs a port", ExecutorType, t.Name)
-		}
-		if _, dup := out[t.Name]; dup {
-			return nil, fmt.Errorf("%s: direct tier %q is listed twice", ExecutorType, t.Name)
-		}
-		switch t.Host {
-		case "":
-			t.Host = hostPod
-		case hostPod, hostNode:
-		default:
-			return nil, fmt.Errorf("%s: direct tier %q: unknown host %q", ExecutorType, t.Name, t.Host)
-		}
-		if t.Path == "" {
-			t.Path = defaultDirectPath
-		}
-		out[t.Name] = t
-	}
-	return out, nil
-}
-
-// StartDirect starts the senders for direct tiers. They stop with ctx.
+// StartDirect starts the senders for direct locations. They stop with ctx.
 func (e *Executor) StartDirect(ctx context.Context) {
-	if len(e.direct) == 0 {
-		return
-	}
 	client := &http.Client{Timeout: directTimeout}
 	for range directWorkers {
 		go func() {
@@ -157,36 +87,48 @@ func (e *Executor) post(ctx context.Context, client *http.Client, m directMsg) {
 	record(m.o, "sent")
 }
 
-func (e *Executor) isDirect(location string) bool {
-	_, ok := e.direct[tierOf(location)]
-	return ok
-}
-
-func (e *Executor) rememberHost(endpoint string, h hostAddr) {
+// locationsOf reads the locations of an endpoint from the data layer and
+// remembers them, so a later session event can reach them. Without a location
+// producer, an endpoint has the two engine tiers.
+func (e *Executor) locationsOf(endpoint scheduling.Endpoint) Locations {
+	md := endpoint.GetMetadata()
+	if md == nil {
+		return nil
+	}
+	var ls Locations
+	if v, ok := endpoint.Get(KVLocationsKey.WithNonEmptyProducerName(LocationProducerType)); ok {
+		ls, _ = v.(Locations)
+	}
+	if len(ls) == 0 {
+		ls = engineLocations(md.ID.String(), []string{TierGPU, TierCPU})
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.hosts[endpoint] = h
+	for _, l := range ls {
+		e.locs[l.ID] = l
+	}
+	return ls
 }
 
-// sendDirect queues one intent for a direct tier. It never blocks. It reports
-// whether the intent was queued.
-func (e *Executor) sendDirect(o owned, session string) bool {
-	tier := e.direct[tierOf(o.Target)]
-	verb, known := directVerbs[o.Action]
-	if !known || o.Request || o.Lease == "" || len(o.Lease) > maxLeaseIDLen || (o.Action == ActionRetain && o.TTL <= 0) {
-		record(o, "dropped")
-		return false
-	}
-	endpoint := endpointOf(o.Target)
+func (e *Executor) location(id string) (Location, bool) {
 	e.mu.Lock()
-	h, ok := e.hosts[endpoint]
-	e.mu.Unlock()
-	host := h.pod
-	if tier.Host == hostNode {
-		host = h.node
-	}
-	if !ok || host == "" {
-		record(o, "dropped") // no request has gone to this endpoint yet
+	defer e.mu.Unlock()
+	l, ok := e.locs[id]
+	return l, ok
+}
+
+func (e *Executor) isDirect(id string) bool {
+	l, ok := e.location(id)
+	return ok && l.Direct()
+}
+
+// sendDirect queues one intent for a direct location. It never blocks. It
+// reports whether the intent was queued.
+func (e *Executor) sendDirect(o owned, session string) bool {
+	loc, ok := e.location(o.Target)
+	verb, known := directVerbs[o.Action]
+	if !ok || !known || o.Request || o.Lease == "" || len(o.Lease) > maxLeaseIDLen || (o.Action == ActionRetain && o.TTL <= 0) {
+		record(o, "dropped")
 		return false
 	}
 	payload := map[string]any{"lease_id": o.Lease}
@@ -194,9 +136,9 @@ func (e *Executor) sendDirect(o owned, session string) bool {
 		payload["ttl_s"] = min(o.TTL, e.maxTTL).Seconds()
 	}
 	message := map[string]any{
-		"protocol_version": protocolVersion, "message_id": uuid.NewString(), "endpoint": endpoint,
+		"protocol_version": protocolVersion, "message_id": uuid.NewString(), "endpoint": loc.Owner,
 		"actions": []any{map[string]any{
-			"action_id": "a0", "action_type": tier.Name + "." + verb, "action_version": actionVersion, "payload": payload,
+			"action_id": "a0", "action_type": loc.Tier + "." + verb, "action_version": actionVersion, "payload": payload,
 		}},
 	}
 	if session != "" {
@@ -207,12 +149,11 @@ func (e *Executor) sendDirect(o owned, session string) bool {
 		record(o, "dropped")
 		return false
 	}
-	m := directMsg{o: o, url: "http://" + net.JoinHostPort(host, strconv.Itoa(tier.Port)) + tier.Path, body: body}
 	select {
-	case e.directQ <- m:
+	case e.directQ <- directMsg{o: o, url: loc.HintURL, body: body}:
 		return true
 	default:
-		record(o, "dropped") // the tier is slower than the hints arrive
+		record(o, "dropped") // the location is slower than the hints arrive
 		return false
 	}
 }

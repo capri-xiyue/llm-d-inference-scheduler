@@ -57,7 +57,7 @@ func fakeTier(t *testing.T) (DirectTier, string, chan map[string]any) {
 	return DirectTier{Name: "node", Port: p, Host: hostNode, Path: "/hints"}, host, got
 }
 
-func sendTo(t *testing.T, e *Executor, pod, nodeAddr, session string) []any {
+func sendTo(t *testing.T, e *Executor, producer *LocationProducer, pod, nodeAddr, session string) []any {
 	t.Helper()
 	payload := fwkrequest.PayloadMap{}
 	req := &scheduling.InferenceRequest{RequestID: "r", Body: &fwkrequest.InferenceRequestBody{Payload: payload}}
@@ -67,6 +67,9 @@ func sendTo(t *testing.T, e *Executor, pod, nodeAddr, session string) []any {
 	}
 	md := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "ns", Name: pod}, Address: "192.0.2.1", NodeAddress: nodeAddr}
 	ep := scheduling.NewEndpoint(md, nil, nil)
+	if producer != nil {
+		ep.Put(KVLocationsKey.WithNonEmptyProducerName(LocationProducerType), producer.LocationsOf(md))
+	}
 	res := &scheduling.SchedulingResult{PrimaryProfileName: "p", ProfileResults: map[string]*scheduling.ProfileRunResult{"p": {TargetEndpoints: []scheduling.Endpoint{ep}}}}
 	require.NoError(t, e.PreRequest(context.Background(), req, res))
 	hints, ok := payload[fieldKVHints].(map[string]any)
@@ -88,17 +91,19 @@ func next(t *testing.T, got chan map[string]any) (map[string]any, map[string]any
 	}
 }
 
-func TestDirectTier(t *testing.T) {
+func TestDirectLocation(t *testing.T) {
 	tier, nodeAddr, got := fakeTier(t)
+	producer, err := NewLocationProducer("", nil, []DirectTier{tier})
+	require.NoError(t, err)
 	policy := &SessionLifecycle{SessionRetention{ttl: 10 * time.Minute, tiers: []string{"node"}}}
-	e, err := NewExecutor("x", ExecutorConfig{DirectTiers: []DirectTier{tier}}, []KVPlacementPolicy{policy})
+	e, err := NewExecutor("x", ExecutorConfig{}, []KVPlacementPolicy{policy})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	e.StartDirect(ctx)
 
-	// A request leases the KV on the engine in band and on the node tier directly.
-	actions := sendTo(t, e, "a", nodeAddr, "s1")
+	// A request leases the KV on the engine in band and on the node location directly.
+	actions := sendTo(t, e, producer, "a", nodeAddr, "s1")
 	require.Len(t, actions, 1)
 	require.Equal(t, "cpu.retain", actions[0].(map[string]any)["action_type"])
 	m, a := next(t, got)
@@ -106,26 +111,21 @@ func TestDirectTier(t *testing.T) {
 	require.Equal(t, map[string]any{"lease_id": "s1", "ttl_s": 600.0}, a["payload"])
 	require.Equal(t, "ns/a", m["endpoint"])
 	require.Equal(t, "s1", m["session_id"])
+	require.Len(t, e.heldBy("s1", time.Now()), 2)
 
-	held := e.heldBy("s1", time.Now())
-	require.Len(t, held, 2)
-	for _, l := range held {
-		require.Equal(t, l.Location == "ns/a/node", l.Direct)
-	}
-
-	// A resume asks the node tier to fetch, with no request in flight.
+	// A resume asks the node location to fetch, with no request in flight.
 	e.Lifecycle(ctx, "s1", EventResumed, time.Now())
 	_, a = next(t, got)
 	require.Equal(t, "node.prefetch", a["action_type"])
 	require.Equal(t, map[string]any{"lease_id": "s1"}, a["payload"])
 	require.Len(t, e.heldBy("s1", time.Now()), 2, "a fetch keeps the lease")
 
-	// A suspend releases on the node tier at once. The engine release waits for a request.
+	// A suspend releases on the node location at once. The engine release waits for a request.
 	e.Lifecycle(ctx, "s1", EventSuspended, time.Now())
 	_, a = next(t, got)
 	require.Equal(t, "node.release", a["action_type"])
 	require.Len(t, e.deferred["ns/a/cpu"], 1)
-	held = e.heldBy("s1", time.Now())
+	held := e.heldBy("s1", time.Now())
 	require.Len(t, held, 1)
 	require.Equal(t, "ns/a/cpu", held[0].Location)
 	select {
@@ -135,40 +135,59 @@ func TestDirectTier(t *testing.T) {
 	}
 }
 
-func TestDirectTierDrops(t *testing.T) {
-	tier, _, got := fakeTier(t)
-	fetchEngine := custom{kind: KindPlacement, f: func(tr Trigger, _ Snapshot) []Intent {
+func TestDirectLocationDrops(t *testing.T) {
+	tier, nodeAddr, got := fakeTier(t)
+	producer, err := NewLocationProducer("", nil, []DirectTier{tier})
+	require.NoError(t, err)
+	var seen Locations
+	p := custom{kind: KindPlacement, f: func(_ Trigger, s Snapshot) []Intent {
+		seen = s.Locations
 		return []Intent{
 			{Action: ActionFetch, Lease: "s1"},                                         // an engine tier has no fetch
-			{Action: ActionRetain, Lease: "s1", TTL: time.Minute, Target: "ns/b/node"}, // no request went to b yet
-			{Action: ActionInvalidate, Request: true, Target: LocationOn(tr.Location, "node")},
+			{Action: ActionRetain, Lease: "s1", TTL: time.Minute, Target: "ns/b/node"}, // not a known location
+			{Action: ActionInvalidate, Request: true, Target: "ns/a/node"},             // needs a request
 		}
 	}}
-	e, err := NewExecutor("x", ExecutorConfig{DirectTiers: []DirectTier{tier}}, []KVPlacementPolicy{fetchEngine})
+	e, err := NewExecutor("x", ExecutorConfig{}, []KVPlacementPolicy{p})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	e.StartDirect(ctx)
-	require.Nil(t, sendTo(t, e, "a", "", "s1"))
+	require.Nil(t, sendTo(t, e, producer, "a", nodeAddr, "s1"))
 	require.Empty(t, e.heldBy("s1", time.Now()))
+	require.Len(t, seen, 3, "the policy sees gpu, cpu and node")
 	select {
 	case m := <-got:
 		t.Fatalf("unexpected hint %v", m)
 	case <-time.After(100 * time.Millisecond):
 	}
+	// Without a producer an endpoint has the two engine tiers.
+	sendTo(t, e, nil, "c", "", "s2")
+	require.Equal(t, engineLocations("ns/c", []string{TierGPU, TierCPU}), seen)
 }
 
-func TestDirectTierConfig(t *testing.T) {
-	p := []KVPlacementPolicy{&SessionRetention{ttl: time.Minute}}
+func TestLocationProducer(t *testing.T) {
 	for _, bad := range [][]DirectTier{
 		{{Name: "", Port: 1}}, {{Name: "cpu", Port: 1}}, {{Name: "a/b", Port: 1}}, {{Name: "node"}},
 		{{Name: "node", Port: 1, Host: "rack"}}, {{Name: "node", Port: 1}, {Name: "node", Port: 2}},
 	} {
-		_, err := NewExecutor("x", ExecutorConfig{DirectTiers: bad}, p)
+		_, err := NewLocationProducer("", nil, bad)
 		require.Error(t, err, "%v", bad)
 	}
-	e, err := NewExecutor("x", ExecutorConfig{DirectTiers: []DirectTier{{Name: "node", Port: 9400}}}, p)
+	_, err := NewLocationProducer("", []string{"disk"}, nil)
+	require.Error(t, err)
+	p, err := NewLocationProducer("", nil, []DirectTier{{Name: "side", Port: 9400}, {Name: "node", Port: 9500, Host: hostNode, Path: "/h"}})
 	require.NoError(t, err)
-	require.Equal(t, DirectTier{Name: "node", Port: 9400, Host: hostPod, Path: defaultDirectPath}, e.direct["node"])
-	require.Equal(t, "ns/a/node", LocationOn("ns/a/cpu", "node"))
+	md := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "ns", Name: "a"}, Address: "10.0.0.1", NodeAddress: "10.1.0.1"}
+	require.Equal(t, Locations{
+		{ID: "ns/a/gpu", Kind: LocationEngine, Tier: "gpu", Owner: "ns/a", Readers: []string{"ns/a"}},
+		{ID: "ns/a/cpu", Kind: LocationEngine, Tier: "cpu", Owner: "ns/a", Readers: []string{"ns/a"}},
+		{ID: "ns/a/side", Kind: LocationPod, Tier: "side", Owner: "ns/a", Readers: []string{"ns/a"}, HintURL: "http://10.0.0.1:9400/v1/kv_hints"},
+		{ID: "ns/a/node", Kind: LocationNode, Tier: "node", Owner: "ns/a", Readers: []string{"ns/a"}, HintURL: "http://10.1.0.1:9500/h"},
+	}, p.LocationsOf(md))
+	md.NodeAddress = ""
+	require.Len(t, p.LocationsOf(md), 3, "a tier with no address yet is left out")
+	clone := p.LocationsOf(md).Clone().(Locations)
+	clone[0].Readers[0] = "x"
+	require.Equal(t, "ns/a", p.LocationsOf(md)[0].Readers[0])
 }

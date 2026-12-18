@@ -15,8 +15,10 @@ limitations under the License.
 */
 
 // Package kvplacement is a prototype of the KV placement policy framework.
-// A policy decides what should happen to KV and returns intents. The executor
-// turns intents into actions on a KV location. A policy never calls an engine.
+// A location is a place that can hold KV, published in the data layer. A
+// policy decides what should happen to KV and returns intents that name
+// locations. The executor turns intents into hints and delivers them. A policy
+// never calls an engine.
 package kvplacement
 
 import (
@@ -78,7 +80,7 @@ const (
 // Trigger is one occasion for a policy to decide.
 type Trigger struct {
 	Type     TriggerType
-	Location string         // the CPU tier of the endpoint that serves the request; empty for lifecycle
+	Location string         // ID of the engine location the request's own hints act on; empty for lifecycle
 	Event    LifecycleEvent // set for lifecycle
 	Time     time.Time      // when the request or event happened
 }
@@ -88,8 +90,6 @@ type HeldLease struct {
 	Lease    string
 	Location string
 	Expires  time.Time
-	// Direct says the location takes hints with no request to carry them.
-	Direct bool
 }
 
 // Snapshot is what a policy may read. Fields are zero when no producer
@@ -103,6 +103,20 @@ type Snapshot struct {
 	SessionRequests int64       // requests of the session completed before this one
 	LastResponseAt  time.Time   // end of the session's previous response
 	Leases          []HeldLease // leases of the session, in every location
+	// Locations are the KV locations a policy can act on. For a request they
+	// are the locations of the endpoint that serves it. For a session event
+	// they are the locations where the session holds a lease.
+	Locations Locations
+}
+
+// Location returns the location with the given ID.
+func (s Snapshot) Location(id string) (Location, bool) {
+	for _, l := range s.Locations {
+		if l.ID == id {
+			return l, true
+		}
+	}
+	return Location{}, false
 }
 
 // Intent names an outcome at a location. It says nothing about how to get there.
@@ -111,7 +125,7 @@ type Intent struct {
 	// Lease identifies the KV. Retain covers the KV the current request uses.
 	// Demote and invalidate act on the KV an earlier retain named the same way.
 	Lease string
-	// Target is the location. Empty means the trigger's location.
+	// Target is the ID of the location. Empty means the trigger's location.
 	Target string
 	// TTL bounds a retain.
 	TTL time.Duration

@@ -38,6 +38,8 @@ plugins:
 - type: kv-executor
   parameters:
     policies: [keep-sessions]
+- type: kv-location-producer
+  parameters:
     directTiers:
     - {name: node, port: 9400, host: node}
 - type: session-retention-policy

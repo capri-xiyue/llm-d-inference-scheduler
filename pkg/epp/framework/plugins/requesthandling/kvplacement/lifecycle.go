@@ -85,11 +85,16 @@ func (e *Executor) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 }
 
 // Lifecycle runs the policies for one session event. An intent for a direct
-// tier is sent at once. Any other waits for the next request to the engine
+// location is sent at once. Any other waits for the next request to the engine
 // that holds the KV.
 func (e *Executor) Lifecycle(ctx context.Context, session string, event LifecycleEvent, at time.Time) {
 	trigger := Trigger{Type: TriggerLifecycle, Event: event, Time: at}
 	snapshot := Snapshot{Session: session, Leases: e.heldBy(session, time.Now())}
+	for _, l := range snapshot.Leases {
+		if loc, ok := e.location(l.Location); ok {
+			snapshot.Locations = append(snapshot.Locations, loc)
+		}
+	}
 	for _, p := range e.policies {
 		if !hasTrigger(p, trigger.Type) {
 			continue
@@ -134,7 +139,7 @@ func (e *Executor) heldBy(session string, now time.Time) []HeldLease {
 	var out []HeldLease
 	for k, h := range e.leases[session] {
 		if h.expires.After(now) {
-			out = append(out, HeldLease{Lease: k.lease, Location: k.location, Expires: h.expires, Direct: e.isDirect(k.location)})
+			out = append(out, HeldLease{Lease: k.lease, Location: k.location, Expires: h.expires})
 		}
 	}
 	return out
@@ -237,8 +242,8 @@ func (p *SessionLifecycle) Triggers() []TriggerType {
 }
 
 // Decide returns a demote for every lease when the session is suspended or
-// ends. When it resumes, it asks each direct tier to fetch the KV. An engine
-// tier needs nothing on resume: the next request takes a lease again.
+// ends. When it resumes, it asks each direct location to fetch the KV. An
+// engine tier needs nothing on resume: the next request takes a lease again.
 func (p *SessionLifecycle) Decide(ctx context.Context, t Trigger, s Snapshot) []Intent {
 	if t.Type == TriggerRequest {
 		return p.SessionRetention.Decide(ctx, t, s)
@@ -248,8 +253,10 @@ func (p *SessionLifecycle) Decide(ctx context.Context, t Trigger, s Snapshot) []
 		switch {
 		case t.Event == EventSuspended || t.Event == EventEnded:
 			out = append(out, Intent{Action: ActionDemote, Lease: l.Lease, Target: l.Location})
-		case t.Event == EventResumed && l.Direct:
-			out = append(out, Intent{Action: ActionFetch, Lease: l.Lease, Target: l.Location})
+		case t.Event == EventResumed:
+			if loc, ok := s.Location(l.Location); ok && loc.Direct() {
+				out = append(out, Intent{Action: ActionFetch, Lease: l.Lease, Target: l.Location})
+			}
 		}
 	}
 	return out

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,7 +41,7 @@ type SessionRetention struct {
 	// invalidateWithoutSession drops the KV of a request that has no session
 	// when it finishes, so it does not take cache space from sessions.
 	invalidateWithoutSession bool
-	// tiers are direct tiers that also get a retain, for example "node".
+	// tiers are tiers of direct locations that also get a retain, for example "node".
 	tiers []string
 }
 
@@ -48,7 +49,7 @@ type sessionRetentionConfig struct {
 	TTL *metav1.Duration `json:"ttl,omitempty"`
 	// InvalidateWithoutSession drops the KV of requests that carry no session.
 	InvalidateWithoutSession bool `json:"invalidateWithoutSession,omitempty"`
-	// Tiers names direct tiers of the executor that also get the lease.
+	// Tiers names tiers of direct locations that also get the lease.
 	Tiers []string `json:"tiers,omitempty"`
 }
 
@@ -76,7 +77,7 @@ func (p *SessionRetention) Kind() PolicyKind            { return KindRetention }
 func (p *SessionRetention) Triggers() []TriggerType     { return []TriggerType{TriggerRequest} }
 
 // Decide returns one retain per session request. Each turn refreshes the lease.
-func (p *SessionRetention) Decide(_ context.Context, t Trigger, s Snapshot) []Intent {
+func (p *SessionRetention) Decide(_ context.Context, _ Trigger, s Snapshot) []Intent {
 	if s.Session == "" {
 		if p.invalidateWithoutSession {
 			return []Intent{{Action: ActionInvalidate, Request: true}}
@@ -88,8 +89,10 @@ func (p *SessionRetention) Decide(_ context.Context, t Trigger, s Snapshot) []In
 		lease += "/" + s.Thread // sub-agents hold their own KV
 	}
 	out := []Intent{{Action: ActionRetain, Lease: lease, TTL: p.ttl}}
-	for _, tier := range p.tiers {
-		out = append(out, Intent{Action: ActionRetain, Lease: lease, TTL: p.ttl, Target: LocationOn(t.Location, tier)})
+	for _, l := range s.Locations {
+		if l.Direct() && slices.Contains(p.tiers, l.Tier) {
+			out = append(out, Intent{Action: ActionRetain, Lease: lease, TTL: p.ttl, Target: l.ID})
+		}
 	}
 	return out
 }

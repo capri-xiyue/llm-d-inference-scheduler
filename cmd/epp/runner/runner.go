@@ -999,6 +999,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(burstprefix.PluginType, fwkplugin.StabilityAlpha, burstprefix.Factory)
 	fwkplugin.Register(p2psource.PluginType, fwkplugin.StabilityAlpha, p2psource.PluginFactory)
 	fwkplugin.Register(selectivekv.PluginType, fwkplugin.StabilityAlpha, selectivekv.PluginFactory)
+	fwkplugin.Register(kvplacement.LocationProducerType, fwkplugin.StabilityAlpha, kvplacement.LocationProducerFactory)
 	fwkplugin.Register(kvplacement.SessionRetentionType, fwkplugin.StabilityAlpha, kvplacement.SessionRetentionFactory)
 	fwkplugin.Register(kvplacement.SessionLifecycleType, fwkplugin.StabilityAlpha, kvplacement.SessionLifecycleFactory)
 	fwkplugin.RegisterWithPluginDependencies(kvplacement.ExecutorType, fwkplugin.StabilityAlpha, kvplacement.ExecutorFactory, kvplacement.ExecutorConfigParser)
