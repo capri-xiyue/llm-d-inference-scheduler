@@ -1,0 +1,100 @@
+# Switchable 3-Arm llm-d EPP configs (built from feat/cachescout-kvplacement):
+#   - arm0-lru.yaml              : Baseline LRU (no kvplacement hints)
+#   - arm1-uniform-lease.yaml    : Kaushik uniform SessionLifecycle leases
+#   - arm2-cachescout-oob.yaml   : CacheScout learned return-rate priority + subagent OOB release
+#
+# Switch active arm by updating the EPP Deployment `--config-file=/config/<arm>.yaml`.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: epp-arm-configs
+  namespace: cachescout-bench
+data:
+  arm0-lru.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+    - type: agent-identity
+    - type: prefix-cache-scorer
+    - type: queue-scorer
+    - type: max-score-picker
+    schedulingProfiles:
+    - name: default
+      plugins:
+      - pluginRef: prefix-cache-scorer
+        weight: 2
+      - pluginRef: queue-scorer
+        weight: 1
+      - pluginRef: max-score-picker
+
+  arm1-uniform-lease.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+    - type: agent-identity
+    - type: kv-location-producer
+      parameters:
+        directTiers:
+        - name: node
+          port: 9400
+          host: pod
+          path: /v1/kv_hints
+    - type: session-lifecycle-policy
+      name: uniform-lease
+      parameters:
+        ttl: 10m
+        tiers: [node]
+    - type: kv-executor
+      parameters:
+        policies: [uniform-lease]
+        tier: cpu
+        forwardLeaseInKVTransferParams: true
+        lifecycleAddress: ":9099"
+    - type: prefix-cache-scorer
+    - type: queue-scorer
+    - type: max-score-picker
+    schedulingProfiles:
+    - name: default
+      plugins:
+      - pluginRef: prefix-cache-scorer
+        weight: 2
+      - pluginRef: queue-scorer
+        weight: 1
+      - pluginRef: max-score-picker
+
+  arm2-cachescout-oob.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+    - type: agent-identity
+    - type: kv-location-producer
+      parameters:
+        directTiers:
+        - name: node
+          port: 9400
+          host: pod
+          path: /v1/kv_hints
+    - type: cachescout-retention-policy
+      name: cachescout
+      parameters:
+        ttl: 10m
+        tiers: [node]
+        priorityScale: normalized
+    - type: kv-executor
+      parameters:
+        policies: [cachescout]
+        tier: cpu
+        forwardLeaseInKVTransferParams: true
+        lifecycleAddress: ":9099"
+    - type: prefix-cache-scorer
+    - type: queue-scorer
+    - type: max-score-picker
+    schedulingProfiles:
+    - name: default
+      plugins:
+      - pluginRef: prefix-cache-scorer
+        weight: 2
+      - pluginRef: queue-scorer
+        weight: 1
+      - pluginRef: max-score-picker

@@ -51,6 +51,7 @@ const (
 	ExecutorType = "kv-executor"
 
 	fieldKVHints         = "kv_hints"
+	fieldKVTransfer      = "kv_transfer_params"
 	protocolVersion      = "0.1"
 	actionVersion        = "1.0"
 	maxLeaseIDLen        = 256 // the engine rejects longer ids
@@ -100,6 +101,11 @@ type ExecutorConfig struct {
 	// example ":9099". Empty disables it. The endpoint has no authentication,
 	// so it must not be reachable from outside the cluster.
 	LifecycleAddress string `json:"lifecycleAddress,omitempty"`
+	// ForwardLeaseInKVTransferParams mirrors the request's primary retain
+	// lease_id (and optional priority/ttl_s) into payload["kv_transfer_params"]
+	// so stock vLLM builds without HTTP kv_hints (#68333) still pass lease
+	// ownership to out-of-tree CPU offloading policies.
+	ForwardLeaseInKVTransferParams bool `json:"forwardLeaseInKVTransferParams,omitempty"`
 }
 
 var (
@@ -114,10 +120,11 @@ var (
 type Executor struct {
 	name       plugin.TypedName
 	policies   []KVPlacementPolicy
-	maxTTL     time.Duration
-	maxActions int
-	tier       string
-	now        func() time.Time
+	maxTTL          time.Duration
+	maxActions      int
+	tier            string
+	forwardKVParams bool
+	now             func() time.Time
 
 	mu       sync.Mutex
 	deferred map[string][]owned           // location -> intents waiting for a request
@@ -206,7 +213,8 @@ func NewExecutor(name string, cfg ExecutorConfig, policies []KVPlacementPolicy) 
 	}
 	e := &Executor{
 		name: plugin.TypedName{Type: ExecutorType, Name: name}, policies: policies,
-		maxTTL: time.Hour, maxActions: 16, now: time.Now, deferred: map[string][]owned{},
+		maxTTL: time.Hour, maxActions: 16, forwardKVParams: cfg.ForwardLeaseInKVTransferParams,
+		now: time.Now, deferred: map[string][]owned{},
 		leases: map[string]map[leaseKey]held{},
 		locs:   map[string]Location{}, directQ: make(chan directMsg, directQueueSize),
 	}
@@ -311,6 +319,23 @@ func (e *Executor) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 	payload[fieldKVHints] = envelope(now, e.tier)
+	if e.forwardKVParams {
+		for _, o := range now {
+			if o.Action == ActionRetain && o.Lease != "" {
+				kvp, _ := payload[fieldKVTransfer].(map[string]any)
+				if kvp == nil {
+					kvp = map[string]any{}
+					payload[fieldKVTransfer] = kvp
+				}
+				kvp["lease_id"] = o.Lease
+				kvp["ttl_s"] = o.TTL.Seconds()
+				if o.Priority > 0 {
+					kvp["priority"] = o.Priority
+				}
+				break
+			}
+		}
+	}
 	request.Body.Mutated = true
 	e.track(snapshot.Session, location, now, trigger.Time)
 	for _, o := range now {

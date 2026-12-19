@@ -450,3 +450,23 @@ func TestCacheScoutConfigAndFactory(t *testing.T) {
 	_, err = CacheScoutFactory("bad", json.NewDecoder(strings.NewReader(`{"ttl":"0s"}`)), nil)
 	require.Error(t, err)
 }
+
+func TestForwardLeaseInKVTransferParams(t *testing.T) {
+	policy, err := NewCacheScoutRetention("cs", cacheScoutConfig{
+		TTL: &metav1.Duration{Duration: 5 * time.Minute},
+	})
+	require.NoError(t, err)
+	e, err := NewExecutor("exec", ExecutorConfig{
+		Tier:                           TierCPU,
+		ForwardLeaseInKVTransferParams: true,
+	}, []KVPlacementPolicy{policy})
+	require.NoError(t, err)
+
+	req, pay := makeAgentReq("s1", "worker1", "s1", "locator")
+	dispatchAgentTurn(t, e, nil, "a", "", req, pay)
+	kvp, ok := pay[fieldKVTransfer].(map[string]any)
+	require.True(t, ok, "kv_transfer_params must carry lease metadata when enabled")
+	require.Equal(t, "s1/worker1", kvp["lease_id"])
+	require.Equal(t, 300.0, kvp["ttl_s"])
+	require.Greater(t, kvp["priority"].(float64), 0.0)
+}

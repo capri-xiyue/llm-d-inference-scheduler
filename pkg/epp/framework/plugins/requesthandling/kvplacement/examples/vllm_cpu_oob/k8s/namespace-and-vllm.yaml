@@ -1,0 +1,90 @@
+# GKE manifests for full llm-d + stock vLLM CPU-OOB 3-arm benchmark (pure Full-Attention, zero vLLM image rebuild).
+#
+# Usage:
+#   kubectl apply -f namespace-and-vllm.yaml
+#   kubectl create configmap oob-cpu-policy -n cachescout-bench \
+#     --from-file=oob_cpu_policy.py=../oob_cpu_policy.py --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f epp-arms.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cachescout-bench
+---
+# Stock vLLM (zero image rebuild) with OOBCacheScoutCPUPolicy mounted via ConfigMap.
+# Edit model / tensor-parallel-size / --kv-cache-memory-bytes / cpu_bytes_to_use
+# depending on B200 (Qwen3-Coder-480B-A35B-Instruct-FP8) vs H100 (Qwen3-32B).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-pure-attn
+  namespace: cachescout-bench
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vllm-pure-attn
+  template:
+    metadata:
+      labels:
+        app: vllm-pure-attn
+    spec:
+      containers:
+      - name: vllm
+        image: vllm/vllm-openai:v0.35.0
+        ports:
+        - name: http
+          containerPort: 8000
+        - name: oob-hints
+          containerPort: 9400
+        env:
+        - name: PYTHONPATH
+          value: /etc/cachescout
+        - name: CACHESCOUT_OOB_HOST
+          value: "0.0.0.0"
+        - name: CACHESCOUT_OOB_PORT
+          value: "9400"
+        - name: CACHESCOUT_OOB_PATH
+          value: /v1/kv_hints
+        args:
+        - --model
+        - Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8
+        - --tensor-parallel-size
+        - "8"
+        - --max-model-len
+        - "262144"
+        - --kv-cache-memory-bytes
+        - "34359738368"
+        - --enable-prefix-caching
+        - --kv-transfer-config
+        - '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":193273528320,"eviction_policy":"OOBCacheScoutCPUPolicy","cache_policy_module_path":"oob_cpu_policy"}}'
+        volumeMounts:
+        - name: oob-policy
+          mountPath: /etc/cachescout
+          readOnly: true
+        resources:
+          limits:
+            nvidia.com/gpu: "8"
+          requests:
+            nvidia.com/gpu: "8"
+      volumes:
+      - name: oob-policy
+        configMap:
+          name: oob-cpu-policy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-pure-attn
+  namespace: cachescout-bench
+spec:
+  clusterIP: None
+  selector:
+    app: vllm-pure-attn
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
+  - name: oob-hints
+    port: 9400
+    targetPort: 9400
