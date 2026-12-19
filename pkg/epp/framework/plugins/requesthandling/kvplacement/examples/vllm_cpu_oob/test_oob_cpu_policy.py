@@ -98,6 +98,25 @@ def _install_vllm_stubs() -> None:
                     if ret is not None:
                         self._indexes[ret][key] = rank
 
+        def on_request_access(self, keys, req_context) -> None:
+            del keys, req_context
+
+        def evict(self, n: int, protected: set):
+            out = []
+            for key in list(self._indexes[0]) + list(self._indexes[1]):
+                if key in protected:
+                    continue
+                chunk = self.chunks.get(key)
+                if chunk is None or chunk.ref_cnt != 0:
+                    continue
+                self._unindex(key)
+                self.chunks.pop(key, None)
+                self._ranks.pop(key, None)
+                out.append((key, chunk))
+                if len(out) == n:
+                    return out
+            return None
+
         def clear(self) -> None:
             self.chunks.clear()
             self._ranks.clear()
@@ -309,6 +328,36 @@ class OOBCacheScoutCPUPolicyTest(unittest.TestCase):
             self.assertEqual(stats["oob_retains"], 3)
             self.assertEqual(stats["oob_releases"], 1)
             self.assertEqual(stats["evicted_zero"], 2)
+
+    def test_inflight_insert_binds_lease_before_request_finished(self) -> None:
+        now = [100.0]
+        policy = OOBCacheScoutCPUPolicy(
+            cache_capacity=16,
+            oob_host="127.0.0.1",
+            oob_port=0,
+            clock=lambda: now[0],
+        )
+        self.addCleanup(policy.close)
+
+        # Existing slow session already finished and sits in CPU cache at prio=10.
+        ctx_slow = ReqContext(
+            req_id="r-slow",
+            kv_transfer_params={"lease_id": "task1/tester", "priority": 10.0, "ttl_s": 600.0},
+        )
+        policy.insert("k_slow", ChunkStatus(chunk_id=0, ref_cnt=0), ctx_slow)
+        policy.on_request_finished([["k_slow"]], set(), set(), ctx_slow)
+
+        # New fast subagent stores k_inflight via insert(), but has NOT called
+        # on_request_finished() yet (still decoding). An eviction occurs now.
+        ctx_fast = ReqContext(
+            req_id="r-fast",
+            kv_transfer_params={"lease_id": "task1/locator", "priority": 80.0, "ttl_s": 600.0},
+        )
+        policy.insert("k_inflight", ChunkStatus(chunk_id=1, ref_cnt=0), ctx_fast)
+
+        victims = policy.evict(1, protected=set())
+        self.assertEqual([k for k, _ in victims], ["k_slow"])
+        self.assertIn("k_inflight", policy.chunks)
 
 
 if __name__ == "__main__":

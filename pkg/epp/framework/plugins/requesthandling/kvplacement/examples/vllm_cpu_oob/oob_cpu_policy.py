@@ -41,6 +41,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -66,6 +67,15 @@ class _LeaseEntry:
     expiry_ts: float
     keys: set[OffloadKey] = field(default_factory=set)
     oob_updated: bool = False
+
+
+@dataclass
+class _ReqHintState:
+    lease_id: str | None
+    priority: float
+    ttl_s: float
+    released: list[str]
+    releases_applied: bool = False
 
 
 def _positive_float(value: Any, default: float) -> float:
@@ -262,6 +272,8 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
         self._leases: dict[str, _LeaseEntry] = {}
         # OffloadKey -> set[lease_id]
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
+        # OffloadKey -> cached sum(priority) across holding leases (maintained incrementally)
+        self._key_scores: dict[OffloadKey, float] = {}
 
         # Metrics
         self.oob_retains = 0
@@ -326,18 +338,60 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
         entry = self._leases.pop(lease_id, None)
         if entry is None:
             return False
+        prio = entry.priority
         for key in entry.keys:
             holders = self._key_to_leases.get(key)
             if holders is not None:
                 holders.discard(lease_id)
                 if not holders:
                     del self._key_to_leases[key]
+                    self._key_scores.pop(key, None)
+                else:
+                    new_score = self._key_scores.get(key, 0.0) - prio
+                    if new_score <= 1e-9:
+                        # Recompute cleanly to avoid float drift.
+                        new_score = sum(
+                            self._leases[lid].priority
+                            for lid in holders
+                            if lid in self._leases
+                        )
+                    self._key_scores[key] = new_score
         return True
 
-    def _bind_lease_keys_locked(
+    def _update_lease_priority_locked(self, entry: _LeaseEntry, new_prio: float) -> None:
+        delta = new_prio - entry.priority
+        if delta == 0.0:
+            return
+        entry.priority = new_prio
+        key_scores = self._key_scores
+        for k in entry.keys:
+            if k in key_scores:
+                key_scores[k] = max(0.0, key_scores[k] + delta)
+
+    def _get_req_hint_state(self, req_context: ReqContext) -> _ReqHintState:
+        getter = getattr(req_context, "get_state", None)
+        if callable(getter):
+            cached = getter(_ReqHintState)
+            if isinstance(cached, _ReqHintState):
+                return cached
+        lease_id, priority, ttl_s, released = _extract_inband_lease(
+            req_context, self._default_priority, self._default_ttl_s
+        )
+        state = _ReqHintState(
+            lease_id=lease_id,
+            priority=priority,
+            ttl_s=ttl_s,
+            released=released,
+        )
+        setter = getattr(req_context, "set_state", None)
+        if callable(setter):
+            setter(state)
+        return state
+
+    def _add_lease_keys_locked(
         self,
         lease_id: str,
-        keys: set[OffloadKey],
+        keys: Sequence[OffloadKey] | set[OffloadKey],
         priority: float,
         ttl_s: float,
         *,
@@ -354,22 +408,38 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
             self._leases[lease_id] = entry
         else:
             if overwrite_priority:
-                entry.priority = priority
+                self._update_lease_priority_locked(entry, priority)
             entry.expiry_ts = max(entry.expiry_ts, now + ttl_s)
 
-        # Replace prior key set with this agent's latest prompt keys (dropping
-        # keys no longer in the latest prompt, e.g. stale hybrid checkpoints).
-        removed = entry.keys - keys
-        added = keys - entry.keys
-        for k in removed:
-            holders = self._key_to_leases.get(k)
-            if holders is not None:
-                holders.discard(lease_id)
-                if not holders:
-                    del self._key_to_leases[k]
-        for k in added:
-            self._key_to_leases.setdefault(k, set()).add(lease_id)
-        entry.keys = set(keys)
+        prio = entry.priority
+        key_scores = self._key_scores
+        for k in keys:
+            if k not in entry.keys:
+                entry.keys.add(k)
+                self._key_to_leases.setdefault(k, set()).add(lease_id)
+                key_scores[k] = key_scores.get(k, 0.0) + prio
+
+    def _apply_req_hint_keys(
+        self, keys: Sequence[OffloadKey] | set[OffloadKey], req_context: ReqContext
+    ) -> None:
+        state = self._get_req_hint_state(req_context)
+        if not state.lease_id and (not state.released or state.releases_applied):
+            return
+        with self._lock:
+            if state.released and not state.releases_applied:
+                for rel_lid in state.released:
+                    self._detach_lease_locked(rel_lid)
+                state.releases_applied = True
+            if state.lease_id and keys:
+                existing = self._leases.get(state.lease_id)
+                overwrite = existing is None or not existing.oob_updated
+                self._add_lease_keys_locked(
+                    state.lease_id,
+                    keys,
+                    state.priority,
+                    state.ttl_s,
+                    overwrite_priority=overwrite,
+                )
 
     def _expire_leases_locked(self) -> int:
         now = self._clock()
@@ -414,7 +484,7 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
                             oob_updated=True,
                         )
                     else:
-                        entry.priority = prio
+                        self._update_lease_priority_locked(entry, prio)
                         entry.expiry_ts = now + ttl_s
                         entry.oob_updated = True
                     self.oob_retains += 1
@@ -440,6 +510,25 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
     # CachePolicy overrides
     # ------------------------------------------------------------------
 
+    def insert(
+        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+    ) -> None:
+        super().insert(key, chunk, req_context)
+        # Bind the storing request's lease immediately on insert so freshly
+        # offloaded chunks do not sit at V(key)=0 while the request is still
+        # decoding (before on_request_finished fires).
+        self._apply_req_hint_keys((key,), req_context)
+
+    def on_request_access(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> None:
+        super().on_request_access(keys, req_context)
+        resident = [k for k in keys if k in self.chunks]
+        if resident:
+            self._apply_req_hint_keys(resident, req_context)
+
     def on_request_finished(
         self,
         key_groups: Sequence[Sequence[OffloadKey]],
@@ -450,31 +539,17 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
         super().on_request_finished(
             key_groups, insertion_only_keys, reused_keys, req_context
         )
-        lease_id, priority, ttl_s, released = _extract_inband_lease(
-            req_context, self._default_priority, self._default_ttl_s
-        )
         req_keys = {
             k
             for k in order_request_keys(key_groups, req_context)
             if k in self.chunks
         }
-        with self._lock:
-            for rel_lid in released:
-                self._detach_lease_locked(rel_lid)
-            if lease_id and req_keys:
-                existing = self._leases.get(lease_id)
-                overwrite = existing is None or not existing.oob_updated
-                self._bind_lease_keys_locked(
-                    lease_id,
-                    req_keys,
-                    priority,
-                    ttl_s,
-                    overwrite_priority=overwrite,
-                )
+        self._apply_req_hint_keys(req_keys, req_context)
 
     def remove(self, key: OffloadKey) -> None:
         super().remove(key)
         with self._lock:
+            self._key_scores.pop(key, None)
             holders = self._key_to_leases.pop(key, None)
             if holders:
                 for lid in holders:
@@ -486,17 +561,10 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
         with self._lock:
             self._leases.clear()
             self._key_to_leases.clear()
+            self._key_scores.clear()
 
     def _score_key_locked(self, key: OffloadKey) -> float:
-        holders = self._key_to_leases.get(key)
-        if not holders:
-            return 0.0
-        total = 0.0
-        for lid in holders:
-            entry = self._leases.get(lid)
-            if entry is not None:
-                total += entry.priority
-        return total
+        return self._key_scores.get(key, 0.0)
 
     def _iter_candidates(self):
         if hasattr(self, "_iter_evictable"):
@@ -511,46 +579,74 @@ class OOBCacheScoutCPUPolicy(LRUCachePolicy):
         if n <= 0:
             return []
 
-        # Collect evictable candidates in LRUCachePolicy's natural recency order
-        # (unretained first, then retained; LRU rank order within each class).
-        candidates: list[tuple[OffloadKey, ChunkStatus]] = []
-        for _, key in self._iter_candidates():
-            if key in protected:
-                continue
-            chunk = self.chunks.get(key)
-            if chunk is None or chunk.ref_cnt != 0:
-                continue
-            candidates.append((key, chunk))
-
-        if len(candidates) < n:
-            return None
-
         t0 = time.perf_counter()
         with self._lock:
+            if not self._leases:
+                evicted = super().evict(n, protected)
+                if evicted is not None:
+                    self.evict_calls += 1
+                    self.evicted_zero += len(evicted)
+                    self.evict_rank_ms += (time.perf_counter() - t0) * 1000.0
+                return evicted
+
             self._expire_leases_locked()
-            scored = [
-                (self._score_key_locked(key), idx, key, chunk)
-                for idx, (key, chunk) in enumerate(candidates)
-            ]
-            # Evict lowest V(key) first (V=0 released/expired/unowned chunks
-            # first), breaking ties by original LRU order (idx).
-            scored.sort(key=lambda item: (item[0], item[1]))
-            victims = scored[:n]
+            key_to_leases = self._key_to_leases
+            key_scores = self._key_scores
+            leases = self._leases
+            chunks = self.chunks
+
+            # Fast pass: collect zero-score (released/expired/unowned) chunks in
+            # LRU order. Stop early as soon as we already have n zero-score victims.
+            zero_victims: list[tuple[OffloadKey, ChunkStatus]] = []
+            pos_candidates: list[tuple[float, int, OffloadKey, ChunkStatus]] = []
+            idx = 0
+            for _, key in self._iter_candidates():
+                if key in protected:
+                    continue
+                chunk = chunks.get(key)
+                if chunk is None or chunk.ref_cnt != 0:
+                    continue
+                score = key_scores.get(key, 0.0)
+                if score <= 0.0:
+                    zero_victims.append((key, chunk))
+                    if len(zero_victims) >= n:
+                        break
+                else:
+                    pos_candidates.append((score, idx, key, chunk))
+                idx += 1
+
+            if len(zero_victims) + len(pos_candidates) < n:
+                return None
 
             evicted: list[tuple[OffloadKey, ChunkStatus]] = []
-            for score, _, key, chunk in victims:
+            for key, chunk in zero_victims[:n]:
                 self._unindex(key)
-                self.chunks.pop(key, None)
+                chunks.pop(key, None)
                 self._ranks.pop(key, None)
-                holders = self._key_to_leases.pop(key, None)
-                if holders:
-                    for lid in holders:
-                        if entry := self._leases.get(lid):
-                            entry.keys.discard(key)
+                key_scores.pop(key, None)
+                key_to_leases.pop(key, None)
                 evicted.append((key, chunk))
-                if score <= 0.0:
-                    self.evicted_zero += 1
+                self.evicted_zero += 1
+
+            rem = n - len(evicted)
+            if rem > 0:
+                if rem == len(pos_candidates):
+                    chosen = pos_candidates
                 else:
+                    chosen = heapq.nsmallest(
+                        rem, pos_candidates, key=lambda item: (item[0], item[1])
+                    )
+                for _, _, key, chunk in chosen:
+                    self._unindex(key)
+                    chunks.pop(key, None)
+                    self._ranks.pop(key, None)
+                    key_scores.pop(key, None)
+                    holders = key_to_leases.pop(key, None)
+                    if holders:
+                        for lid in holders:
+                            if entry := leases.get(lid):
+                                entry.keys.discard(key)
+                    evicted.append((key, chunk))
                     self.evicted_pos += 1
 
             self.evict_calls += 1
